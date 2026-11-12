@@ -5,7 +5,55 @@ import { ADB_ERRORS } from './config.js';
 // Helper to wait
 export const wait = (ms) => new Promise(resolve => setTimeout(resolve, ms));
 
+// Guidance for "Unable to claim interface": the ADB interface is already held by
+// another process. WebUSB cannot take it over — it must be freed on the user's side.
+const CLAIM_HELP = "לא ניתן להשתלט על חיבור ה-USB למכשיר. תוכנה אחרת כבר מחוברת אליו.\n\n" +
+    "פתרון:\n" +
+    "• סגרו תוכנות שמשתמשות ב-ADB: Android Studio, scrcpy, Samsung Smart Switch, וכו'.\n" +
+    "• סגרו לשוניות/חלונות דפדפן אחרים שפתוחים במתקין זה.\n" +
+    "• אם מותקן ADB במחשב, הריצו בטרמינל: adb kill-server\n" +
+    "• נתקו את הכבל, חברו מחדש, ונסו שוב.";
+
+// Classify a connection-time failure into a user-facing message. Returns null for
+// the benign "user cancelled the device picker" case so we stay quiet.
+function describeConnectError(e) {
+    const name = e && e.name;
+    const msg = ((e && e.message) || String(e));
+
+    // User dismissed the WebUSB device chooser — not an error worth alarming over.
+    if (name === 'NotFoundError' || /No device selected|no device chosen/i.test(msg)) {
+        return null;
+    }
+    if (/claim(ing)?\s+interface|unable to claim/i.test(msg)) {
+        return { toast: "המכשיר תפוס ע\"י תוכנה אחרת", help: CLAIM_HELP };
+    }
+    if (name === 'SecurityError' || /access denied|protected class/i.test(msg)) {
+        return { toast: "הגישה למכשיר נדחתה. נסו לנתק ולחבר מחדש.", help: null };
+    }
+    if (name === 'NetworkError' || /disconnected|device unavailable/i.test(msg)) {
+        return { toast: "המכשיר התנתק. בדקו את הכבל ונסו שוב.", help: null };
+    }
+    return { toast: "שגיאה בחיבור: " + msg, help: null };
+}
+
+// Best-effort release of any handle this tab is holding, so a retry after a failed
+// attempt (or a stale handle) starts clean.
+async function releaseUsbDevice() {
+    try {
+        if (appState.webUsbInstance && typeof appState.webUsbInstance.close === 'function') {
+            await appState.webUsbInstance.close();
+        }
+    } catch (e) {
+        console.warn("USB release failed (ignored):", e);
+    }
+    appState.webUsbInstance = null;
+    appState.adbInstance = null;
+}
+
 export async function connectAdb() {
+    const btn = document.getElementById('btn-connect');
+    if (btn) btn.disabled = true;
+
     try {
         // Assumes Adb is loaded globally via script tag (or you can import if using bundler)
         appState.webUsbInstance = await Adb.open("WebUSB");
@@ -29,8 +77,20 @@ export async function connectAdb() {
             showToast("המכשיר חובר בהצלחה");
         }
     } catch (e) {
-        showToast("שגיאה בחיבור: " + e.message);
-        console.error(e);
+        console.error("ADB connect failed:", e);
+        await releaseUsbDevice();
+
+        const info = describeConnectError(e);
+        if (info) {
+            showToast(info.toast);
+            updateStatusBadge('adb-status', `<span class="material-symbols-rounded">link_off</span> ${info.toast}`, 'error');
+            if (info.help) {
+                log(info.toast, 'error');
+                alert(info.help);
+            }
+        }
+    } finally {
+        if (btn) btn.disabled = false;
     }
 }
 
