@@ -6,6 +6,29 @@ import { restoreAccounts } from './accounts.js';
 
 let apkBlob = null;
 
+// Apply the platform-supported exemptions that keep the app running reliably under
+// Doze, Adaptive Battery, Battery Saver and background-activity restrictions. These
+// mirror the system "Ignore battery optimizations" toggle. The app is already a
+// Device Owner (which exempts it from most limits); this makes the exemption explicit.
+// Each command is best-effort — availability varies by OEM/Android version — so a
+// failure here is logged but never aborts the installation.
+async function applyBatteryExemptions() {
+    const pkg = CONFIG.TARGET_PACKAGE;
+    const commands = [
+        [`dumpsys deviceidle whitelist +${pkg}`, "Doze battery-optimization allowlist"],
+        [`cmd appops set ${pkg} RUN_IN_BACKGROUND allow`, "Allow background run"],
+        [`cmd appops set ${pkg} RUN_ANY_IN_BACKGROUND allow`, "Allow any background run"]
+    ];
+
+    for (const [command, description] of commands) {
+        try {
+            await executeAdbCommand(command, description, false, { ignoreErrors: true });
+        } catch (e) {
+            log(`דילוג על ${description}: ${e.message}`, 'warn');
+        }
+    }
+}
+
 export async function startDownload() {
     const btn = document.getElementById('btn-download');
     const bar = document.getElementById('dl-progress-bar');
@@ -120,7 +143,11 @@ export async function runInstallation() {
         
         // Grant Needed Permissions
         await executeAdbCommand(`pm grant ${CONFIG.TARGET_PACKAGE} android.permission.WRITE_SECURE_SETTINGS`, "Grant Secure Settings");
-        
+
+        // Battery / background reliability exemptions (platform-supported, non-fatal).
+        updateProgress(0.9);
+        await applyBatteryExemptions();
+
         // Launch
         updateProgress(1.0);
         await executeAdbCommand(`am start -n ${CONFIG.TARGET_PACKAGE}/.MainActivity`, "Launch");

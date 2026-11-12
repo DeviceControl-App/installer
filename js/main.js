@@ -1,9 +1,9 @@
 // js/main.js
-import { navigateTo, toggleVideo, log, showToast, copyLogToClipboard } from './ui.js';
+import { navigateTo, toggleVideo, showToast, copyLogToClipboard } from './ui.js';
 import { connectAdb } from './adb-client.js';
 import { checkAccounts, runAccountBypass } from './accounts.js';
 import { startDownload, runInstallation } from './installer.js';
-import { appState, restoreSessionState } from './state.js';
+import { appState } from './state.js';
 
 // 1. ATTACH TO WINDOW IMMEDIATELY
 window.navigateTo = navigateTo;
@@ -29,22 +29,17 @@ window.toggleBypassWarning = () => {
 
 // 2. INITIALIZE
 document.addEventListener('DOMContentLoaded', () => {
-    // Per user request, wipe storage on every load to ensure a clean state.
+    // Start every session from a clean state (accounts are detected live from the
+    // device, never from cached storage — so no stale state can leak across runs).
     try {
         localStorage.clear();
     } catch (e) {
         console.error("Failed to clear local storage:", e);
     }
 
-    // Check Browser
+    // Check browser WebUSB support.
     if (!('usb' in navigator)) {
         document.getElementById('page-main-content').style.display = 'none';
         document.getElementById('compatibility-notice').style.display = 'block';
-    }
-
-    // Restore previous session if crashed
-    const restoredCount = restoreSessionState();
-    if (restoredCount > 0) {
-        log(`נמצאה הפעלה קודמת שנקטעה: ${restoredCount} חבילות מושבתות.`, 'warn');
     }
 });

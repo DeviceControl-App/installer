@@ -1,4 +1,4 @@
-import { appState, restoreSessionState } from './state.js';
+import { appState } from './state.js';
 import { log, showToast, updateStatusBadge } from './ui.js';
 import { ADB_ERRORS } from './config.js';
 
@@ -27,7 +27,6 @@ export async function connectAdb() {
             appState.adbConnected = true;
 
             showToast("המכשיר חובר בהצלחה");
-            restoreSessionState();
         }
     } catch (e) {
         showToast("שגיאה בחיבור: " + e.message);
@@ -55,21 +54,29 @@ async function checkDeviceIntegrity() {
     } catch (e) { console.log("Root check skipped or clean"); }
 }
 
-export async function executeAdbCommand(command, description, silent = false) {
+export async function executeAdbCommand(command, description, silent = false, opts = {}) {
     if (!appState.adbInstance) throw new Error("ADB Not Connected");
     if (!silent) log(`> ${description}...`, 'info');
-    
+
+    // ignoreErrors: for read-only scans (e.g. account/package listing) where the
+    // raw output is what we want. Avoids the failure heuristic below falsely
+    // throwing on output that merely contains the words "error"/"failure".
+    const { ignoreErrors = false } = opts;
+
     try {
         const shell = await appState.adbInstance.shell(command);
         const response = await readAll(shell);
-        const lowerRes = response.toLowerCase();
 
-        // Error Parsing
-        for (const [key, hebrewMsg] of Object.entries(ADB_ERRORS)) {
-            if (response.includes(key)) throw new Error(hebrewMsg + ` (${key})`);
-        }
-        if (lowerRes.includes("failure") || lowerRes.includes("error")) {
-            throw new Error("נכשלה הפעולה: " + response);
+        if (!ignoreErrors) {
+            const lowerRes = response.toLowerCase();
+
+            // Known, mapped errors -> friendly message.
+            for (const [key, hebrewMsg] of Object.entries(ADB_ERRORS)) {
+                if (response.includes(key)) throw new Error(hebrewMsg + ` (${key})`);
+            }
+            if (lowerRes.includes("failure") || lowerRes.includes("error")) {
+                throw new Error("נכשלה הפעולה: " + response);
+            }
         }
 
         if (!silent) log(` הצלחה: ${description}`, 'success');

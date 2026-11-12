@@ -11,75 +11,119 @@ const ICONS = {
 };
 
 function getAccountVisuals(type) {
-    const t = type.toLowerCase();
+    const t = (type || '').toLowerCase();
     if (t.includes('google')) return { label: 'Google', html: ICONS.google, class: 'acc-google' };
     if (t.includes('samsung') || t.includes('osp')) return { label: 'Samsung', html: ICONS.samsung, class: 'acc-samsung' };
     return { label: type, html: ICONS.generic, class: 'acc-unknown' };
 }
 
-// --- Logic ---
+// --- Account scanning ---
+
+// Read-only sources that list on-device accounts. Fetched independently so that
+// one unsupported command on a given OEM build cannot abort the whole scan.
+const ACCOUNT_SOURCES = [
+    'dumpsys account',
+    'cmd account list --user 0',
+    'cmd account list'
+];
+
+// Matches ONLY real account records of the shape `Account {name=..., type=...}`.
+// The leading boundary prevents matches on `SharedAccount {...}` /
+// `AuthenticatorDescription {...}` (registered authenticators, present even with
+// zero accounts), and the field patterns never cross the closing `}` — so a
+// `name=` from one section can no longer be paired with a `type=` from another.
+const ACCOUNT_RE = /(?<![A-Za-z])Account\s*\{\s*name=([^,}]+?)\s*,\s*type=([^}]+?)\s*\}/gi;
 
 async function getAllAccountData() {
-    let output = "";
-    try {
-        output += await executeAdbCommand("cmd account list --user 0", "Scan User 0", true) + "\n";
-        output += await executeAdbCommand("cmd account list", "Scan General", true) + "\n";
-        output += await executeAdbCommand("dumpsys account", "Deep Dump", true) + "\n";
-    } catch (e) { console.warn(e); }
+    let output = '';
+    for (const cmd of ACCOUNT_SOURCES) {
+        try {
+            output += await executeAdbCommand(cmd, `Scan: ${cmd}`, true, { ignoreErrors: true }) + '\n';
+        } catch (e) {
+            console.warn(`Account scan source failed: ${cmd}`, e);
+        }
+    }
     return output;
 }
 
+// Parse the combined scan output into a deduplicated list of { name, type }.
+function parseAccounts(output) {
+    const unique = new Map();
+    for (const m of output.matchAll(ACCOUNT_RE)) {
+        const name = m[1].trim();
+        const type = m[2].trim();
+        if (!name || !type) continue;
+        unique.set(`${name}|${type}`, { name, type });
+    }
+    return [...unique.values()];
+}
+
 export async function checkAccounts() {
-    if (!appState.adbConnected) return showToast("ADB לא מחובר");
-    
+    if (!appState.adbConnected) return showToast('ADB לא מחובר');
+
     const listDiv = document.getElementById('account-list');
     const bypassBtn = document.getElementById('btn-bypass-trigger');
-    
+    const nextBtn = document.getElementById('btn-next-acc');
+
     updateStatusBadge('account-status', 'בודק...', '');
     bypassBtn.style.display = 'none';
     listDiv.innerHTML = '';
 
     try {
-        const output = await getAllAccountData();
-        const accountRegex = /(?:name=([^\s,]+)[^}]*type=([^\s}]+))/gi;
-        const matches = [...output.matchAll(accountRegex)];
-        
-        const unique = new Map();
-        matches.forEach(m => unique.set(`${m[1]}|${m[2]}`, {name: m[1], type: m[2]}));
+        const accounts = parseAccounts(await getAllAccountData());
 
-        if (unique.size === 0) {
+        if (accounts.length === 0) {
             updateStatusBadge('account-status', 'מכשיר נקי', 'success');
-            document.getElementById('btn-next-acc').disabled = false;
+            nextBtn.disabled = false;
             appState.accountsClean = true;
             listDiv.innerHTML = `<div style="text-align:center; padding:20px; color:#81C784;"><span class="material-symbols-rounded">check_circle</span><p>נקי מחשבונות</p></div>`;
-        } else {
-            updateStatusBadge('account-status', `נמצאו ${unique.size} חשבונות`, 'error');
-            
-            // Show bypass button (Note: Logic to block SDK 34+ is in the click handler in main.js)
-            bypassBtn.style.display = 'inline-flex';
-            
-            appState.accountsClean = false;
-            document.getElementById('btn-next-acc').disabled = true;
-
-            let html = '';
-            unique.forEach(acc => {
-                const vis = getAccountVisuals(acc.type);
-                html += `<div class="account-card ${vis.class}"><div class="account-icon-wrapper">${vis.html}</div><div class="account-info"><div class="account-name">${acc.name}</div><div class="account-type">${vis.label}</div></div></div>`;
-            });
-            listDiv.innerHTML = html;
+            return;
         }
+
+        updateStatusBadge('account-status', `נמצאו ${accounts.length} חשבונות`, 'error');
+        // Bypass button (SDK 34+ is blocked in the click handler in main.js)
+        bypassBtn.style.display = 'inline-flex';
+        appState.accountsClean = false;
+        nextBtn.disabled = true;
+
+        listDiv.innerHTML = accounts.map(acc => {
+            const vis = getAccountVisuals(acc.type);
+            return `<div class="account-card ${vis.class}"><div class="account-icon-wrapper">${vis.html}</div><div class="account-info"><div class="account-name">${acc.name}</div><div class="account-type">${vis.label}</div></div></div>`;
+        }).join('');
     } catch (e) {
-        showToast("שגיאה בבדיקה");
+        showToast('שגיאה בבדיקה');
         console.error(e);
     }
+}
+
+// Resolve the set of packages to disable for the detected accounts.
+async function resolvePackagesToDisable(accounts) {
+    const packages = new Set();
+
+    for (const { type } of accounts) {
+        const pkg = ACCOUNT_PKG_MAP[type] || (type.includes('.') ? type : null);
+        if (pkg) packages.add(pkg);
+    }
+
+    // Known offenders are added only if actually installed.
+    for (const off of KNOWN_OFFENDERS) {
+        try {
+            const check = await executeAdbCommand(`pm list packages ${off}`, `Checking ${off}`, true, { ignoreErrors: true });
+            if (check.includes(off)) packages.add(off);
+        } catch (e) {
+            console.warn(`Offender check failed: ${off}`, e);
+        }
+    }
+
+    return packages;
 }
 
 export async function runAccountBypass() {
     if (!appState.adbConnected) return;
 
-    // Double check for Android 14+ just in case the UI check was bypassed
+    // Android 14+ (SDK 34) blocks ADB account disabling; double-check in case the UI gate was bypassed.
     if (appState.sdkVersion >= 34) {
-        showToast("פעולה זו אינה זמינה באנדרואיד 14+");
+        showToast('פעולה זו אינה זמינה באנדרואיד 14+');
         document.getElementById('bypass-warning').style.display = 'none';
         return;
     }
@@ -88,25 +132,8 @@ export async function runAccountBypass() {
     updateStatusBadge('account-status', 'מבצע השבתה...', '');
 
     try {
-        const output = await getAllAccountData();
-        let packagesToDisable = new Set();
-        
-        // Regex for packages/types
-        const fuzzy = /(?:type=([^\s}]+))|([a-zA-Z0-9._-]+@[a-zA-Z0-9._-]+\.[a-zA-Z0-9._-]+)/gi;
-        const matches = [...output.matchAll(fuzzy)];
-
-        for (const m of matches) {
-            if (m[1]) { // Type match
-                const pkg = ACCOUNT_PKG_MAP[m[1]] || (m[1].includes('.') ? m[1] : null);
-                if (pkg) packagesToDisable.add(pkg);
-            }
-        }
-
-        // Add Known Offenders
-        for (const off of KNOWN_OFFENDERS) {
-            const check = await executeAdbCommand(`pm list packages ${off}`, `Checking ${off}`, true);
-            if (check.includes(off)) packagesToDisable.add(off);
-        }
+        const accounts = parseAccounts(await getAllAccountData());
+        const packagesToDisable = await resolvePackagesToDisable(accounts);
 
         let count = 0;
         for (const pkg of packagesToDisable) {
@@ -117,11 +144,13 @@ export async function runAccountBypass() {
                 await executeAdbCommand(`pm disable-user --user 0 ${pkg}`, `השבתת ${pkg}`);
                 appState.disabledPackages.push(pkg);
                 count++;
-            } catch (e) { log(`Failed to disable ${pkg}`, 'error'); }
+            } catch (e) {
+                log(`Failed to disable ${pkg}`, 'error');
+            }
         }
 
         saveSessionState();
-        
+
         if (count > 0) {
             await wait(2000);
             appState.accountsClean = true;
@@ -130,18 +159,20 @@ export async function runAccountBypass() {
         } else {
             checkAccounts();
         }
-
-    } catch (e) { showToast("שגיאה ב Bypass: " + e.message); }
+    } catch (e) {
+        showToast('שגיאה ב Bypass: ' + e.message);
+    }
 }
 
 export async function restoreAccounts() {
     if (appState.disabledPackages.length === 0) return;
-    log("משחזר חשבונות...", 'info');
+    log('משחזר חשבונות...', 'info');
     for (const pkg of appState.disabledPackages) {
-        try { await executeAdbCommand(`pm enable ${pkg}`, `Restore ${pkg}`); }
-        catch (e) {}
+        try {
+            await executeAdbCommand(`pm enable ${pkg}`, `Restore ${pkg}`);
+        } catch (e) { /* best-effort restore */ }
     }
     appState.disabledPackages = [];
     localStorage.removeItem('mdm_disabled_packages');
-    log("שוחזר בהצלחה", 'success');
+    log('שוחזר בהצלחה', 'success');
 }
