@@ -1,6 +1,6 @@
 import { appState } from './state.js';
 import { CONFIG } from './config.js';
-import { executeAdbCommand, wait, readAll } from './adb-client.js';
+import { executeAdbCommand, wait, readAll, summarizeOutput } from './adb-client.js';
 import { log, showToast, updateProgress, navigateTo } from './ui.js';
 import { restoreAccounts } from './accounts.js';
 
@@ -22,9 +22,14 @@ async function applyBatteryExemptions() {
 
     for (const [command, description] of commands) {
         try {
-            await executeAdbCommand(command, description, false, { ignoreErrors: true });
+            const out = await executeAdbCommand(command, description, true, { ignoreErrors: true });
+            if (/error|exception|unknown|fail|not found|denied|invalid/i.test(out)) {
+                log(`⚠ ${description}: לא נתמך במכשיר זה (${summarizeOutput(out)})`, 'warn');
+            } else {
+                log(`✓ ${description}`, 'success');
+            }
         } catch (e) {
-            log(`דילוג על ${description}: ${e.message}`, 'warn');
+            log(`⚠ דילוג על ${description}: ${e.message}`, 'warn');
         }
     }
 }
@@ -69,6 +74,7 @@ export async function startDownload() {
 
         apkBlob = new Blob(chunks, { type: "application/vnd.android.package-archive" });
         appState.apkDownloaded = true;
+        log(`APK הורד בהצלחה (${(apkBlob.size / (1024 * 1024)).toFixed(1)}MB)`, 'success');
 
         if (statusText) statusText.innerText = 'ההורדה הושלמה בהצלחה!';
         if (infoText) infoText.innerText = 'קובץ ה-APK הורד בהצלחה. עובר להתקנה...';
@@ -76,6 +82,7 @@ export async function startDownload() {
         setTimeout(() => navigateTo('page-install', 4), 1000);
 
     } catch (e) {
+        log(`הורדת ה-APK נכשלה: ${e.message}`, 'error');
         showToast("שגיאה בהורדת ה-APK: " + e.message);
         if (statusText) statusText.innerText = "ההורדה נכשלה";
         if (infoText) infoText.innerText = "שגיאה בהורדת ה-APK משרת GitHub: " + e.message;
@@ -98,63 +105,84 @@ export async function runInstallation() {
     document.querySelector('.phone-controls').style.display = 'none';
     document.getElementById('phone-success-message').style.display = 'flex';
 
+    let step = "בדיקה מקדימה";
+    log("— התחלת התקנה —", 'info');
+
     try {
         // Pre-checks: check if another device owner is already configured
+        log("> בדיקת מנהל מכשיר (Device Owner) קיים...", 'info');
         try {
             const shell = await appState.adbInstance.shell("dumpsys device_policy");
             const policy = await readAll(shell);
-            if (policy.includes("Device Owner:") || policy.includes("Device Owner (User 0):")) {
-                const ownerSection = policy.split(/Device Owner.*?:/i)[1]?.split(/Profile Owner|User \d+:|\n\s*\n/)[0] || "";
-                if (ownerSection.includes("admin=ComponentInfo") && !ownerSection.includes(CONFIG.TARGET_PACKAGE)) {
+            const ownerSection = /Device Owner/i.test(policy)
+                ? (policy.split(/Device Owner.*?:/i)[1]?.split(/Profile Owner|User \d+:|\n\s*\n/)[0] || "")
+                : "";
+            if (ownerSection.includes("admin=ComponentInfo")) {
+                if (!ownerSection.includes(CONFIG.TARGET_PACKAGE)) {
                     throw new Error("קיים ניהול אחר (Device Owner) על המכשיר. יש לבצע איפוס יצרן.");
                 }
+                log("ℹ DeviceControl כבר מוגדר כמנהל המכשיר (התקנה חוזרת / עדכון).", 'info');
+            } else {
+                log("✓ לא מוגדר מנהל מכשיר אחר", 'success');
             }
         } catch (e) {
             if (e.message.includes("קיים ניהול אחר")) throw e;
-            console.warn("Dumpsys device_policy check skipped or clean:", e);
+            log(`⚠ לא ניתן היה לבדוק Device Owner קיים: ${e.message}`, 'warn');
         }
         
         // Ensure APK is loaded from remote URL
+        step = "הורדת APK";
         if (!apkBlob) {
-            log("מוריד APK מהשרת...", 'info');
+            log("> מוריד APK מהשרת...", 'info');
             const resp = await fetch(CONFIG.REMOTE_APK_URL);
             if (!resp.ok) throw new Error("שגיאה בהורדת ה-APK משרת GitHub (" + resp.status + ")");
             apkBlob = await resp.blob();
+            log(`✓ APK הורד (${(apkBlob.size / (1024 * 1024)).toFixed(1)}MB)`, 'success');
         }
 
         // Push
-        log("מעביר קובץ...", 'info');
+        step = "העברת הקובץ למכשיר";
+        log("> מעביר קובץ למכשיר...", 'info');
         const sync = await appState.adbInstance.sync();
         const file = new File([apkBlob], "app.apk");
         await sync.push(file, "/data/local/tmp/app.apk", 0o644, (s, t) => updateProgress(0.1 + (s/t)*0.3));
         await sync.quit();
+        log("✓ הקובץ הועבר למכשיר", 'success');
         
         await wait(1000);
 
         // Install
+        step = "התקנת האפליקציה";
         updateProgress(0.5);
         await executeAdbCommand(`pm install -r -g "/data/local/tmp/app.apk"`, "Install APK");
         
         await wait(2000);
 
         // Set Owner
+        step = "הגדרת מנהל מכשיר";
         updateProgress(0.8);
         await executeAdbCommand(`dpm set-device-owner ${CONFIG.TARGET_PACKAGE}/${CONFIG.DEVICE_ADMIN}`, "Set Owner");
         
         // Grant Needed Permissions
+        step = "מתן הרשאות";
         await executeAdbCommand(`pm grant ${CONFIG.TARGET_PACKAGE} android.permission.WRITE_SECURE_SETTINGS`, "Grant Secure Settings");
 
         // Battery / background reliability exemptions (platform-supported, non-fatal).
+        step = "החרגה מחיסכון בסוללה";
         updateProgress(0.9);
         await applyBatteryExemptions();
 
         // Launch
+        step = "הפעלת האפליקציה";
         updateProgress(1.0);
         await executeAdbCommand(`am start -n ${CONFIG.TARGET_PACKAGE}/.MainActivity`, "Launch");
 
+        log("— ההתקנה הסתיימה בהצלחה —", 'success');
         showToast("הסתיים בהצלחה!");
     } catch (e) {
-        log(`Error: ${e.message}`, 'error');
+        // executeAdbCommand already logged the details of ADB failures.
+        if (!e.logged) log(`✗ ${e.message}`, 'error');
+        log(`— ההתקנה נכשלה בשלב: ${step} —`, 'error');
         showToast("התקנה נכשלה");
     } finally {
         if (appState.disabledPackages.length > 0) await restoreAccounts();

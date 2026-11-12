@@ -74,6 +74,7 @@ export async function checkAccounts() {
 
         if (accounts.length === 0) {
             updateStatusBadge('account-status', 'מכשיר נקי', 'success');
+            log('✓ לא נמצאו חשבונות במכשיר', 'success');
             nextBtn.disabled = false;
             appState.accountsClean = true;
             listDiv.innerHTML = `<div style="text-align:center; padding:20px; color:#81C784;"><span class="material-symbols-rounded">check_circle</span><p>נקי מחשבונות</p></div>`;
@@ -81,6 +82,7 @@ export async function checkAccounts() {
         }
 
         updateStatusBadge('account-status', `נמצאו ${accounts.length} חשבונות`, 'error');
+        log(`נמצאו ${accounts.length} חשבונות במכשיר (${[...new Set(accounts.map(a => getAccountVisuals(a.type).label))].join(', ')})`, 'warn');
         // Bypass button (SDK 34+ is blocked in the click handler in main.js)
         bypassBtn.style.display = 'inline-flex';
         appState.accountsClean = false;
@@ -145,7 +147,7 @@ export async function runAccountBypass() {
                 appState.disabledPackages.push(pkg);
                 count++;
             } catch (e) {
-                log(`Failed to disable ${pkg}`, 'error');
+                // Details already logged by executeAdbCommand.
             }
         }
 
@@ -167,12 +169,19 @@ export async function runAccountBypass() {
 export async function restoreAccounts() {
     if (appState.disabledPackages.length === 0) return;
     log('משחזר חשבונות...', 'info');
+    const failed = [];
     for (const pkg of appState.disabledPackages) {
         try {
-            await executeAdbCommand(`pm enable ${pkg}`, `Restore ${pkg}`);
-        } catch (e) { /* best-effort restore */ }
+            await executeAdbCommand(`pm enable ${pkg}`, `שחזור ${pkg}`);
+        } catch (e) {
+            failed.push(pkg);
+        }
     }
     appState.disabledPackages = [];
     localStorage.removeItem('mdm_disabled_packages');
-    log('שוחזר בהצלחה', 'success');
+    if (failed.length === 0) {
+        log('✓ כל החשבונות שוחזרו', 'success');
+    } else {
+        log(`⚠ לא שוחזרו: ${failed.join(', ')} — יש להפעיל אותן ידנית בהגדרות > אפליקציות`, 'warn');
+    }
 }

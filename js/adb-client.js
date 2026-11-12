@@ -67,6 +67,7 @@ export async function connectAdb() {
             model = model.replace('ro.product.model:', '').trim() || "Generic Android";
 
             updateStatusBadge('adb-status', `<span class="material-symbols-rounded">link</span> מחובר: ${model}`, 'success');
+            log(`המכשיר חובר: ${model} (Android SDK ${appState.sdkVersion || 'לא ידוע'})`, 'success');
 
             document.getElementById('btn-connect').style.display = 'none';
             const nextBtn = document.getElementById('btn-next-adb');
@@ -84,10 +85,8 @@ export async function connectAdb() {
         if (info) {
             showToast(info.toast);
             updateStatusBadge('adb-status', `<span class="material-symbols-rounded">link_off</span> ${info.toast}`, 'error');
-            if (info.help) {
-                log(info.toast, 'error');
-                alert(info.help);
-            }
+            log(`חיבור נכשל: ${info.toast} (${e && e.name ? e.name + ': ' : ''}${(e && e.message) || e})`, 'error');
+            if (info.help) alert(info.help);
         }
     } finally {
         if (btn) btn.disabled = false;
@@ -111,7 +110,9 @@ async function checkDeviceIntegrity() {
             log("אזהרה קריטית: זוהה מכשיר עם ROOT.", 'error');
             alert("אזהרה: המכשיר מזוהה כ-בעל Root.");
         }
-    } catch (e) { console.log("Root check skipped or clean"); }
+    } catch (e) {
+        log(`בדיקות מקדימות לא הושלמו: ${e.message}`, 'warn');
+    }
 }
 
 export async function executeAdbCommand(command, description, silent = false, opts = {}) {
@@ -128,23 +129,42 @@ export async function executeAdbCommand(command, description, silent = false, op
         const response = await readAll(shell);
 
         if (!ignoreErrors) {
-            const lowerRes = response.toLowerCase();
+            let message = null;
 
-            // Known, mapped errors -> friendly message.
+            // Known, mapped errors -> friendly message (first match wins; map is ordered).
             for (const [key, hebrewMsg] of Object.entries(ADB_ERRORS)) {
-                if (response.includes(key)) throw new Error(hebrewMsg + ` (${key})`);
+                if (response.includes(key)) { message = hebrewMsg; break; }
             }
-            if (lowerRes.includes("failure") || lowerRes.includes("error")) {
-                throw new Error("נכשלה הפעולה: " + response);
+            if (!message && /\b(failure|failed|error|exception)\b|INSTALL_FAILED/i.test(response)) {
+                message = "הפעולה נכשלה במכשיר.";
+            }
+            if (message) {
+                const err = new Error(message);
+                err.adbOutput = response;
+                throw err;
             }
         }
 
-        if (!silent) log(` הצלחה: ${description}`, 'success');
+        if (!silent) log(`✓ ${description}`, 'success');
         return response;
     } catch (e) {
-        if (!silent) log(` שגיאה ב${description}: ${e.message}`, 'error');
+        if (!silent) {
+            log(`✗ ${description}: ${e.message}`, 'error');
+            if (e.adbOutput) log(`פלט המכשיר: ${summarizeOutput(e.adbOutput)}`, 'warn');
+            e.logged = true;
+        }
         throw e;
     }
+}
+
+// Condense raw device output for the log: drop Java stack-frame lines ("at ...")
+// and cap the length, so the real error line stays readable in reports.
+export function summarizeOutput(output) {
+    const lines = String(output).split('\n')
+        .map(l => l.trim())
+        .filter(l => l && !l.startsWith('at '));
+    const text = lines.slice(0, 4).join('\n');
+    return text.length > 400 ? text.slice(0, 400) + '…' : (text || '(ריק)');
 }
 
 // Stream Reader
