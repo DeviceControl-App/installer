@@ -1,5 +1,5 @@
 import { appState } from './state.js';
-import { CONFIG } from './config.js';
+import { CONFIG, ADB_ERRORS } from './config.js';
 import { executeAdbCommand, wait, readAll, summarizeOutput } from './adb-client.js';
 import { log, showToast, updateProgress, navigateTo } from './ui.js';
 import { restoreAccounts } from './accounts.js';
@@ -106,6 +106,7 @@ export async function runInstallation() {
     document.getElementById('phone-success-message').style.display = 'flex';
 
     let step = "בדיקה מקדימה";
+    let alreadyOwner = false; // DeviceControl is already Device Owner (reinstall / update)
     log("— התחלת התקנה —", 'info');
 
     try {
@@ -121,6 +122,7 @@ export async function runInstallation() {
                 if (!ownerSection.includes(CONFIG.TARGET_PACKAGE)) {
                     throw new Error("קיים ניהול אחר (Device Owner) על המכשיר. יש לבצע איפוס יצרן.");
                 }
+                alreadyOwner = true;
                 log("ℹ DeviceControl כבר מוגדר כמנהל המכשיר (התקנה חוזרת / עדכון).", 'info');
             } else {
                 log("✓ לא מוגדר מנהל מכשיר אחר", 'success');
@@ -161,7 +163,11 @@ export async function runInstallation() {
         // Set Owner
         step = "הגדרת מנהל מכשיר";
         updateProgress(0.8);
-        await executeAdbCommand(`dpm set-device-owner ${CONFIG.TARGET_PACKAGE}/${CONFIG.DEVICE_ADMIN}`, "Set Owner");
+        if (alreadyOwner) {
+            log("✓ מנהל מכשיר כבר מוגדר — מדלג על שלב זה", 'success');
+        } else {
+            await setDeviceOwner();
+        }
         
         // Grant Needed Permissions
         step = "מתן הרשאות";
@@ -188,4 +194,32 @@ export async function runInstallation() {
         if (appState.disabledPackages.length > 0) await restoreAccounts();
         btn.disabled = false;
     }
+}
+
+// Runs `dpm set-device-owner`. If Android reports that a device owner is already
+// set AND that owner is our own component (pre-check couldn't read dumpsys),
+// that is a successful reinstall, not a failure.
+async function setDeviceOwner() {
+    const component = `${CONFIG.TARGET_PACKAGE}/${CONFIG.DEVICE_ADMIN}`;
+    log("> Set Owner...", 'info');
+    const out = await executeAdbCommand(`dpm set-device-owner ${component}`, "Set Owner", true, { ignoreErrors: true });
+    const current = out.match(/but device owner \(([^)]+)\) is already set/);
+    if (current && current[1].startsWith(CONFIG.TARGET_PACKAGE + "/")) {
+        log("✓ DeviceControl כבר מוגדר כמנהל המכשיר — אין צורך להגדיר שוב", 'success');
+        return;
+    }
+    // Anything else: re-run the normal error mapping/logging on the same output.
+    for (const [key, msg] of Object.entries(ADB_ERRORS)) {
+        if (out.includes(key)) return failOwner(msg, out);
+    }
+    if (/\b(failure|failed|error|exception)\b/i.test(out)) return failOwner("הפעולה נכשלה במכשיר.", out);
+    log("✓ Set Owner", 'success');
+}
+
+function failOwner(message, out) {
+    log(`✗ Set Owner: ${message}`, 'error');
+    log(`פלט המכשיר: ${summarizeOutput(out)}`, 'warn');
+    const err = new Error(message);
+    err.logged = true;
+    throw err;
 }
